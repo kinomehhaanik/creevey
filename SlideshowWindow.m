@@ -5,8 +5,10 @@
 //a letter to Creative Commons, 559 Nathan Abbott Way, Stanford,
 //California 94305, USA.
 
+@import AVKit;
 #import "DYJpegtran.h"
 #import "DYExiftags.h"
+#import "DYVideoSupport.h"
 
 #import "SlideshowWindow.h"
 #import "DYImageView.h"
@@ -44,6 +46,14 @@ static BOOL UsingMagicMouse(NSEvent *e) {
 	r.size.height -= _notchHeight;
 	return r;
 }
+@end
+
+// Plays video files like Quick Look does. It never takes keyboard focus,
+// so arrow keys, space, Esc etc. still reach the slideshow window.
+@interface DYVideoPlayerView : AVPlayerView
+@end
+@implementation DYVideoPlayerView
+- (BOOL)acceptsFirstResponder { return NO; }
 @end
 
 
@@ -96,6 +106,10 @@ static BOOL UsingMagicMouse(NSEvent *e) {
 
 	_Atomic BOOL _stopLoading;
 	unsigned short int _sortType;
+
+	DYVideoPlayerView *videoView;
+	NSString *videoPath; // resolved path of the video being played, nil if none
+	id videoEndObserver;
 }
 @synthesize autoRotate, autoadvanceTime = timerIntvl;
 
@@ -362,6 +376,7 @@ static NSSize BoundingSizeForScreen(NSScreen *screen) {
 		currentIndex = NSNotFound;
 	}
 	_stopLoading = YES;
+	[self stopVideo];
 	[self killTimer];
 	[imgCache abortCaching];
 	[_upcomingQueue cancelAllOperations];
@@ -519,6 +534,7 @@ static NSSize BoundingSizeForScreen(NSScreen *screen) {
 
 - (void)runTimer {
 	[self killTimer]; // always remove the old timer
+	if (videoPath) return; // videos advance when they finish playing
 	if (loopMode || currentIndex+1 < filenames.count) {
 		//NSLog(@"scheduling timer from %d", currentIndex);
 		autoTimer = [NSTimer
@@ -679,12 +695,14 @@ scheduledTimerWithTimeInterval:timerIntvl
 		[infoFld sizeToFit];
 		exifFld.string = @"";
 		imgView.image = nil;
+		[self stopVideo];
 		self.title = NSProcessInfo.processInfo.processName;
 		return;
 	}
 	NSString *theFile = filenames[currentIndex];
 	NSString *resolvedPath = ResolveAliasToPath(theFile);
 	[self setTitleWithRepresentedFilename:theFile];
+	[self updateVideoForFile:resolvedPath];
 	NSImage *img = [self loadFromCache:resolvedPath];
 	[self displayCats];
 	if (img) {
@@ -743,6 +761,94 @@ scheduledTimerWithTimeInterval:timerIntvl
 			[imgCache cacheFile:aPath fullSize:q];
 		}];
 	}
+}
+
+#pragma mark video and location (fork additions)
+- (void)updateVideoForFile:(NSString *)path {
+	if (!IsVideo(path.pathExtension.lowercaseString)) {
+		[self stopVideo];
+		return;
+	}
+	if ([videoPath isEqualToString:path]) return; // displayImage gets called repeatedly for the same file
+	[self stopVideo];
+	if (!videoView) {
+		videoView = [[DYVideoPlayerView alloc] initWithFrame:imgView.bounds];
+		videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+		videoView.controlsStyle = AVPlayerViewControlsStyleFloating;
+		videoView.showsFullScreenToggleButton = NO;
+		videoView.videoGravity = AVLayerVideoGravityResizeAspect;
+		// below the info/EXIF/group fields, which are also subviews of imgView
+		[imgView addSubview:videoView positioned:NSWindowBelow relativeTo:nil];
+	}
+	videoView.frame = imgView.bounds;
+	videoPath = [path copy];
+	AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSURL fileURLWithPath:path isDirectory:NO]];
+	AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
+	__weak SlideshowWindow *weakSelf = self;
+	videoEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:item queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+		[weakSelf videoDidFinish];
+	}];
+	videoView.player = player;
+	videoView.hidden = NO;
+	[self killTimer];
+	[player play];
+}
+
+- (void)stopVideo {
+	if (videoEndObserver) {
+		[NSNotificationCenter.defaultCenter removeObserver:videoEndObserver];
+		videoEndObserver = nil;
+	}
+	if (videoView.player) {
+		[videoView.player pause];
+		videoView.player = nil;
+	}
+	videoView.hidden = YES;
+	videoPath = nil;
+}
+
+- (void)videoDidFinish {
+	// with auto-advance on, move on once the video has played to the end
+	if (timerIntvl && !timerPaused && currentIndex != NSNotFound)
+		[self jump:1];
+}
+
+- (void)toggleVideoPlayback {
+	AVPlayer *player = videoView.player;
+	if (player.rate != 0) {
+		[player pause];
+	} else {
+		if (CMTimeCompare(player.currentTime, player.currentItem.duration) >= 0)
+			[player seekToTime:kCMTimeZero];
+		[player play];
+	}
+}
+
+- (void)showMessage:(NSString *)s {
+	infoFld.hidden = NO;
+	infoFld.stringValue = s;
+	[infoFld sizeToFit];
+}
+
+// like IrfanView: open the photo's GPS location in Google Maps
+- (void)openLocationInMaps {
+	if (currentIndex >= filenames.count) { NSBeep(); return; }
+	double lat, lon;
+	if (!DYLocationForFile(ResolveAliasToPath(filenames[currentIndex]), &lat, &lon)) {
+		NSBeep();
+		[self showMessage:NSLocalizedString(@"No GPS location in this file", @"")];
+		return;
+	}
+	NSString *s = [NSString stringWithFormat:@"https://www.google.com/maps/search/?api=1&query=%.6f,%.6f", lat, lon];
+	NSURL *url = [NSURL URLWithString:s];
+	if (url) [NSWorkspace.sharedWorkspace openURL:url];
+}
+
+// Esc in full screen quits the app; in a window (and with 'q') it just ends the slideshow
+- (void)escapePressed {
+	BOOL quit = _fullscreenMode;
+	[self endSlideshow];
+	if (quit) [NSApp terminate:nil];
 }
 
 - (void)showLoopAnimation {
@@ -910,8 +1016,10 @@ scheduledTimerWithTimeInterval:timerIntvl
 		// loading filenames
 		switch(c) {
 			case 'q':
-			case '\x1b':
 				[self endSlideshow];
+				return;
+			case '\x1b':
+				[self escapePressed];
 				return;
 			default:
 				NSBeep();
@@ -983,6 +1091,11 @@ scheduledTimerWithTimeInterval:timerIntvl
 			[self setTimer:1.5];
 			break;
 		case ' ':
+			if (videoPath) {
+				// like Quick Look: space plays/pauses the video
+				[self toggleVideoPlayback];
+				break;
+			}
 			if (timerIntvl && autoTimer) {
 				//[self setTimer:0];
 				[self pauseTimer];
@@ -1011,8 +1124,13 @@ scheduledTimerWithTimeInterval:timerIntvl
 			[self jump:10];
 			break;
 		case 'q':
-		case '\x1b': // escape
 			[self endSlideshow];
+			break;
+		case '\x1b': // escape
+			[self escapePressed];
+			break;
+		case 'm':
+			[self openLocationInMaps];
 			break;
 		case 'i':
 			// cycles three ways: info, info + exif, none
@@ -1167,6 +1285,12 @@ scheduledTimerWithTimeInterval:timerIntvl
 		// or wait til after call to super
 	}
 	[super sendEvent:e];
+	// clicking the video controls can hand them keyboard focus; take it back so keys keep working
+	if (videoView && t == NSEventTypeLeftMouseUp) {
+		id fr = self.firstResponder;
+		if ([fr isKindOfClass:NSView.class] && [(NSView *)fr isDescendantOf:videoView])
+			[self makeFirstResponder:nil];
+	}
 }
 
 - (void)scrollWheel:(NSEvent *)e {

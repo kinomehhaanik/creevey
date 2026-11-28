@@ -17,6 +17,7 @@
 #import "DYJpegtranPanel.h"
 #import "DYVersChecker.h"
 #import "DYExiftags.h"
+#import "DYVideoSupport.h"
 
 // The thumbs cache should always store images using the resolved filename as the key.
 // This prevents duplication somewhat, but it means when you look things up
@@ -45,7 +46,7 @@ NSMutableAttributedString* Fileinfo2EXIFString(NSString *origPath, DYImageCache 
 		[s appendFormat:@"\n[%@->%@]", NSLocalizedString(@"Alias", @""), path];
 	DYImageInfo *i = [cache infoForKey:path];
 	if (i) {
-		id exifStr = [DYExiftags tagsForFile:path moreTags:moreExif];
+		id exifStr = IsVideo(path.pathExtension.lowercaseString) ? DYVideoInfoString(path) : [DYExiftags tagsForFile:path moreTags:moreExif];
 		[s appendFormat:@"\n%@ (%qu bytes)\n%@: %d %@: %d",
 			FileSize2String(i->fileSize), i->fileSize,
 			NSLocalizedString(@"Width", @""), (int)i->pixelSize.width,
@@ -144,7 +145,7 @@ NSMutableAttributedString* Fileinfo2EXIFString(NSString *origPath, DYImageCache 
 		@"appearance": @0,
 		@"thumbCellWidth": @120.0f,
 		@"getInfoVisible": @NO,
-		@"autoVersCheck": @YES,
+		@"autoVersCheck": @NO, // fork: upstream updates would replace the fork
 		@"jpegPreserveModDate": @NO,
 		@"slideshowAutoadvance": @NO,
 		@"slideshowAutoadvanceTime": @5.5f,
@@ -200,6 +201,7 @@ NSMutableAttributedString* Fileinfo2EXIFString(NSString *origPath, DYImageCache 
 			}
 			CFRelease(t);
 		}
+		[filetypes addObjectsFromArray:DYVideoFileExtensions()];
 		_revealedDirectories = [[NSMutableSet alloc] initWithObjects:[NSURL fileURLWithPath:(@"~/Desktop/").stringByResolvingSymlinksInPath isDirectory:YES], nil];
 		fileextensions = [filetypes.allObjects sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
 		creeveyWindows = [[NSMutableArray alloc] initWithCapacity:5];
@@ -1452,6 +1454,7 @@ NSDirectoryEnumerator *CreeveyEnumerator(NSString *path, BOOL recurseSubfolders)
 				filetypeDescriptions[ext] = s ? [s stringByAppendingFormat:@" / %@", description] : description;
 			}
 		}
+		[filetypeDescriptions addEntriesFromDictionary:DYVideoFileTypeDescriptions()];
 	}
 	if ([tableColumn.identifier isEqualToString:@"enabled"]) return @([filetypes containsObject:fileextensions[row]]);
 	if ([tableColumn.identifier isEqualToString:@"description"]) return filetypeDescriptions[fileextensions[row]];

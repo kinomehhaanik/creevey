@@ -9,6 +9,7 @@
 
 #import "DYImageCache.h"
 #import "DYCarbonGoodies.h"
+#import "DYVideoSupport.h"
 #import <sys/stat.h>
 
 #define N_StringFromFileSize_UNITS 3
@@ -49,6 +50,7 @@ static CGImageSourceRef CGImageSourceCreateFromPath(NSString *path) {
 @interface DYImageInfo () <NSDiscardableContent>
 @property unsigned int counter;
 @property (nonatomic, strong) NSImage *image;
+- (void)loadVideoPosterWithMaxSize:(CGSize)maxSize badge:(BOOL)badge;
 @end
 @implementation DYImageInfo
 @synthesize image, path;
@@ -75,7 +77,31 @@ static CGImageSourceRef CGImageSourceCreateFromPath(NSString *path) {
 	return NSEqualSizes(pixelSize, image.size);
 }
 
+// maxSize of zero means full size; badge adds a "play" symbol (for thumbnails)
+- (void)loadVideoPosterWithMaxSize:(CGSize)maxSize badge:(BOOL)badge {
+	CGSize natural = CGSizeZero;
+	CGImageRef ref = DYCreateVideoPosterImage(path, maxSize, &natural);
+	exifOrientation = 0; // the generator already applies the track's rotation
+	if (ref == NULL) return;
+	if (badge) {
+		CGImageRef badged = DYCreateImageWithPlayBadge(ref);
+		if (badged) {
+			CFRelease(ref);
+			ref = badged;
+		}
+	}
+	image = [[NSImage alloc] initWithCGImage:ref size:NSZeroSize];
+	CFRelease(ref);
+	pixelSize = (natural.width > 0 && natural.height > 0) ? natural : image.size;
+	quality = NSEqualSizes(pixelSize, image.size) ? DYImageQualityFull : DYImageQualityHigh;
+}
+
 - (void)loadFullSizeImage {
+	if (IsVideo(path.pathExtension.lowercaseString)) {
+		[self loadVideoPosterWithMaxSize:CGSizeZero badge:NO];
+		if (image) quality = DYImageQualityFull;
+		return;
+	}
 	CGImageSourceRef src = CGImageSourceCreateFromPath(path);
 	if (src) {
 		size_t idx = CGImageSourceGetPrimaryImageIndex(src);
@@ -132,6 +158,11 @@ static CGImageRef CreateScaledNicer(CGImageRef ref, NSSize boundingSize) {
 }
 
 - (void)loadHighInterpolationImage:(NSSize)boundingSize {
+	if (IsVideo(path.pathExtension.lowercaseString)) {
+		[self loadVideoPosterWithMaxSize:boundingSize badge:NO];
+		quality = DYImageQualityHigh;
+		return;
+	}
 	CGImageSourceRef src = CGImageSourceCreateFromPath(path);
 	if (src) {
 		size_t idx = CGImageSourceGetPrimaryImageIndex(src);
@@ -420,6 +451,11 @@ static void ScaleCGImage(CGImageSourceRef orig, CGSize boundingSize, DYImageInfo
 		return;  // nsimage crashes on zero-length files
 	NSString *path = imgInfo.path;
 	NSString *ext = path.pathExtension.lowercaseString;
+	if (IsVideo(ext)) {
+		// thumbnails get a "play" badge so videos stand out in the browser
+		[imgInfo loadVideoPosterWithMaxSize:boundingSize badge:_fastThumbnails];
+		return;
+	}
 	char *data;
 	size_t len;
 	unsigned short thumbW, thumbH, rawW, rawH, orientation;
@@ -471,7 +507,9 @@ static void ScaleCGImage(CGImageSourceRef orig, CGSize boundingSize, DYImageInfo
 - (void)createFullsizeImage:(DYImageInfo *)imgInfo {
 	if (imgInfo->fileSize == 0) return;
 	NSString *path = imgInfo.path;
-	if (IsNotCGImage(path.pathExtension.lowercaseString)) {
+	if (IsVideo(path.pathExtension.lowercaseString)) {
+		[imgInfo loadFullSizeImage];
+	} else if (IsNotCGImage(path.pathExtension.lowercaseString)) {
 		NSImage *img = [[NSImage alloc] initWithContentsOfFile:path];
 		imgInfo.image = img;
 		imgInfo->pixelSize = img.size;
